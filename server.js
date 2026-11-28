@@ -1,4 +1,3 @@
-
 const http = require("http");
 const tls = require("tls");
 const net = require("net");
@@ -8,10 +7,66 @@ const PORT = process.env.PORT || 3000;
 const HOST = "integration.niceappdomain.com";
 const NICE_PORT = 7890;
 
+// =====================================================
+// NHK QUEUE – iba jedna komunikácia s bránou naraz
+// =====================================================
+
+let nhkQueue = Promise.resolve();
+
+function runNhkExclusive(task) {
+  const run = nhkQueue.then(task, task);
+
+  nhkQueue = run.then(
+    () => undefined,
+    () => undefined
+  );
+
+  return run;
+}
+
+// STATUS – súbežné požiadavky zdieľajú jedno spojenie
+
+let statusInFlight = null;
+
+function getStatusExclusive() {
+  if (statusInFlight) {
+    return statusInFlight;
+  }
+
+  statusInFlight = runNhkExclusive(async () => {
+    const password = await getNhkPassword();
+    return await connectAndGetStatus(password);
+  }).finally(() => {
+    statusInFlight = null;
+  });
+
+  return statusInFlight;
+}
+
+// =====================================================
+// CACHE NHK HESLA
+// =====================================================
+
+let nhkPasswordCache = {
+  value: null,
+  expiresAt: 0
+};
+
+// =====================================================
+// JSON RESPONSE
+// =====================================================
+
 function json(res, status, data) {
-  res.writeHead(status, { "Content-Type": "application/json" });
+  res.writeHead(status, {
+    "Content-Type": "application/json"
+  });
+
   res.end(JSON.stringify(data));
 }
+
+// =====================================================
+// AUTHORIZATION
+// =====================================================
 
 function authorized(req) {
   const expected = process.env.RELAY_SECRET || "";
@@ -26,7 +81,19 @@ function authorized(req) {
     crypto.timingSafeEqual(a, b);
 }
 
+// =====================================================
+// GET NHK PASSWORD – CACHE 10 MINUTES
+// =====================================================
+
 async function getNhkPassword() {
+
+  if (
+    nhkPasswordCache.value &&
+    Date.now() < nhkPasswordCache.expiresAt
+  ) {
+    return nhkPasswordCache.value;
+  }
+
   const email = process.env.MYNICE_EMAIL;
   const password = process.env.MYNICE_PASSWORD;
   const targetMac = process.env.NHK_TARGET_MAC;
@@ -57,7 +124,9 @@ async function getNhkPassword() {
   );
 
   if (!tokenResponse.ok) {
-    throw new Error(`MyNice login failed: HTTP ${tokenResponse.status}`);
+    throw new Error(
+      `MyNice login failed: HTTP ${tokenResponse.status}`
+    );
   }
 
   const tokenData = await tokenResponse.json();
@@ -77,32 +146,51 @@ async function getNhkPassword() {
   );
 
   if (!userResponse.ok) {
-    throw new Error(`MyNice user lookup failed: HTTP ${userResponse.status}`);
+    throw new Error(
+      `MyNice user lookup failed: HTTP ${userResponse.status}`
+    );
   }
 
   const userData = await userResponse.json();
   const data = userData.data || userData;
 
   const normalizeMac = value =>
-    String(value || "").replace(/[^a-fA-F0-9]/g, "").toUpperCase();
+    String(value || "")
+      .replace(/[^a-fA-F0-9]/g, "")
+      .toUpperCase();
 
   const wantedMac = normalizeMac(targetMac);
 
   for (const device of (data.smartDevices || [])) {
     for (const item of (device.accessoryCredentials || [])) {
+
       if (normalizeMac(item.accessoryMacAddress) === wantedMac) {
+
         if (item.accessoryPassword) {
+
+          nhkPasswordCache.value = item.accessoryPassword;
+
+          nhkPasswordCache.expiresAt =
+            Date.now() + 10 * 60 * 1000;
+
           return item.accessoryPassword;
         }
       }
     }
   }
 
-  throw new Error("Accessory password not found for target MAC");
+  throw new Error(
+    "Accessory password not found for target MAC"
+  );
 }
+
+// =====================================================
+// CONNECT AND SEND – NHK CONNECT TEST
+// =====================================================
 
 function connectAndSend(xml) {
   return new Promise((resolve, reject) => {
+
     const socket = tls.connect({
       host: HOST,
       port: NICE_PORT,
@@ -116,9 +204,12 @@ function connectAndSend(xml) {
 
     const finish = result => {
       if (settled) return;
+
       settled = true;
+
       clearTimeout(timer);
       socket.destroy();
+
       resolve({
         requestWritten,
         ...result
@@ -137,6 +228,7 @@ function connectAndSend(xml) {
     }, 7000);
 
     socket.once("secureConnect", () => {
+
       const frame = Buffer.concat([
         Buffer.from([0x02]),
         Buffer.from(xml, "utf8"),
@@ -144,8 +236,12 @@ function connectAndSend(xml) {
       ]);
 
       socket.write(frame, error => {
+
         if (error) {
-          finish({ error: error.message });
+          finish({
+            error: error.message
+          });
+
           return;
         }
 
@@ -154,6 +250,7 @@ function connectAndSend(xml) {
     });
 
     socket.on("data", chunk => {
+
       chunks.push(chunk);
 
       const received = Buffer.concat(chunks);
@@ -172,7 +269,9 @@ function connectAndSend(xml) {
     });
 
     socket.once("end", () => {
+
       const received = Buffer.concat(chunks);
+
       finish({
         timedOut: false,
         remoteClosed: true,
@@ -184,8 +283,11 @@ function connectAndSend(xml) {
     });
 
     socket.once("close", () => {
+
       if (!settled) {
+
         const received = Buffer.concat(chunks);
+
         finish({
           timedOut: false,
           remoteClosed: true,
@@ -198,21 +300,32 @@ function connectAndSend(xml) {
     });
 
     socket.once("error", error => {
-      finish({ error: error.message });
+      finish({
+        error: error.message
+      });
     });
   });
 }
 
-
+// =====================================================
+// CRYPTOGRAPHY
+// =====================================================
 
 function sha256(data) {
-  return crypto.createHash("sha256").update(data).digest();
+  return crypto
+    .createHash("sha256")
+    .update(data)
+    .digest();
 }
 
 function hexToBuffer(value) {
-  if (!/^[0-9a-fA-F]+$/.test(value) || value.length % 2 !== 0) {
+  if (
+    !/^[0-9a-fA-F]+$/.test(value) ||
+    value.length % 2 !== 0
+  ) {
     throw new Error("Invalid hexadecimal value");
   }
+
   return Buffer.from(value, "hex");
 }
 
@@ -220,50 +333,86 @@ function reverseBuffer(buffer) {
   return Buffer.from(buffer).reverse();
 }
 
+// =====================================================
+// NHK FRAME READER
+// =====================================================
+
 function createFrameReader(socket) {
+
   let buffer = Buffer.alloc(0);
   const waiters = [];
 
   function flush() {
+
     while (waiters.length) {
+
       const start = buffer.indexOf(0x02);
       const end = buffer.indexOf(0x03);
 
       if (start < 0 || end < start) return;
 
-      const frame = buffer.subarray(start, end + 1);
+      const frame = buffer.subarray(
+        start,
+        end + 1
+      );
+
       buffer = buffer.subarray(end + 1);
 
       const waiter = waiters.shift();
+
       clearTimeout(waiter.timer);
+
       waiter.resolve(frame);
     }
   }
 
   socket.on("data", chunk => {
-    buffer = Buffer.concat([buffer, chunk]);
+
+    buffer = Buffer.concat([
+      buffer,
+      chunk
+    ]);
+
     flush();
   });
 
   return function readFrame(timeoutMs = 7000) {
+
     return new Promise((resolve, reject) => {
+
       const waiter = {
         resolve,
+
         timer: setTimeout(() => {
+
           const index = waiters.indexOf(waiter);
-          if (index >= 0) waiters.splice(index, 1);
-          reject(new Error("NHK response timeout"));
+
+          if (index >= 0) {
+            waiters.splice(index, 1);
+          }
+
+          reject(
+            new Error("NHK response timeout")
+          );
+
         }, timeoutMs)
       };
 
       waiters.push(waiter);
+
       flush();
     });
   };
 }
 
+// =====================================================
+// WRITE NHK FRAME
+// =====================================================
+
 function writeFrame(socket, xml) {
+
   return new Promise((resolve, reject) => {
+
     const frame = Buffer.concat([
       Buffer.from([0x02]),
       Buffer.from(xml, "utf8"),
@@ -271,13 +420,22 @@ function writeFrame(socket, xml) {
     ]);
 
     socket.write(frame, error => {
-      if (error) reject(error);
-      else resolve();
+
+      if (error) {
+        reject(error);
+      } else {
+        resolve();
+      }
     });
   });
 }
 
+// =====================================================
+// XML ATTRIBUTE
+// =====================================================
+
 function extractAttribute(xml, tag, attribute) {
+
   const tagMatch = xml.match(
     new RegExp(`<${tag}\\b([^>]*)>`, "i")
   );
@@ -291,7 +449,12 @@ function extractAttribute(xml, tag, attribute) {
   return attrMatch ? attrMatch[1] : null;
 }
 
+// =====================================================
+// NHK LOGS
+// =====================================================
+
 async function connectAndGetLogs(nhkPassword) {
+
   const username = process.env.NHK_USERNAME;
   const source = process.env.NHK_SOURCE_ID;
   const target = process.env.NHK_TARGET_MAC;
@@ -300,7 +463,9 @@ async function connectAndGetLogs(nhkPassword) {
     throw new Error("Missing NHK environment variables");
   }
 
-  const cc = crypto.randomBytes(4).toString("hex").toUpperCase();
+  const cc = crypto.randomBytes(4)
+    .toString("hex")
+    .toUpperCase();
 
   const escapeXml = value =>
     String(value).replace(/[&<>"']/g, char => ({
@@ -319,11 +484,16 @@ async function connectAndGetLogs(nhkPassword) {
   });
 
   try {
+
     await new Promise((resolve, reject) => {
+
       socket.once("secureConnect", resolve);
       socket.once("error", reject);
+
       socket.setTimeout(15000, () => {
-        reject(new Error("TLS connection timeout"));
+        reject(
+          new Error("TLS connection timeout")
+        );
       });
     });
 
@@ -331,14 +501,17 @@ async function connectAndGetLogs(nhkPassword) {
 
     const readFrame = createFrameReader(socket);
 
-    // 1. CONNECT
+    // CONNECT
+
     const connectXml =
       `<Request id="1" protocolType="NHK" protocolVersion="1.0" source="${escapeXml(source)}" target="${escapeXml(target)}" type="CONNECT" gw="production"><Authentication username="${escapeXml(username)}" cc="${cc}"/></Request>`;
 
     await writeFrame(socket, connectXml);
 
     const connectFrame = await readFrame();
-    const connectResponse = connectFrame.toString("utf8");
+
+    const connectResponse =
+      connectFrame.toString("utf8");
 
     const sc = extractAttribute(
       connectResponse,
@@ -359,14 +532,16 @@ async function connectAndGetLogs(nhkPassword) {
       );
     }
 
-    // 2. Výpočet sessionPassword podľa NHKProtocolImpl
+    // SESSION PASSWORD
+
     const sessionPassword = sha256(Buffer.concat([
       hexToBuffer(nhkPassword),
       reverseBuffer(hexToBuffer(sc)),
       reverseBuffer(hexToBuffer(cc))
     ]));
 
-    // 3. LOGS – nasledujúce ID po CONNECT id=1
+    // LOGS
+
     const logsId = 513;
 
     const prefix =
@@ -374,15 +549,20 @@ async function connectAndGetLogs(nhkPassword) {
 
     const suffix = `</Sign></Request>`;
 
-    // Podpis: BASE64(SHA256(SHA256(XML pred Sign) + sessionPassword))
     const signPosition = prefix.indexOf("<Sign>");
-const unsignedBytes = Buffer.from(
-  prefix.substring(0, signPosition),
-  "utf8"
-);
+
+    const unsignedBytes = Buffer.from(
+      prefix.substring(0, signPosition),
+      "utf8"
+    );
+
     const firstHash = sha256(unsignedBytes);
+
     const signature = sha256(
-      Buffer.concat([firstHash, sessionPassword])
+      Buffer.concat([
+        firstHash,
+        sessionPassword
+      ])
     ).toString("base64");
 
     const logsXml = prefix + signature + suffix;
@@ -390,30 +570,45 @@ const unsignedBytes = Buffer.from(
     await writeFrame(socket, logsXml);
 
     const logsFrame = await readFrame(10000);
-    const logsResponse = logsFrame.toString("utf8");
+
+    const logsResponse =
+      logsFrame.toString("utf8");
 
     return {
       success: true,
       test: "NHK LOGS VIA RENDER",
+
       connect: {
-        response: connectResponse.replace(/[\x02\x03]/g, "")
+        response: connectResponse.replace(
+          /[\x02\x03]/g,
+          ""
+        )
       },
+
       logs: {
         requestId: logsId,
         signatureGenerated: true,
         responseBytes: logsFrame.length,
         responseHex: logsFrame.toString("hex"),
-        response: logsResponse.replace(/[\x02\x03]/g, "")
+
+        response: logsResponse.replace(
+          /[\x02\x03]/g,
+          ""
+        )
       }
     };
+
   } finally {
     socket.destroy();
   }
 }
 
-
+// =====================================================
+// NHK STATUS
+// =====================================================
 
 async function connectAndGetStatus(nhkPassword) {
+
   const username = process.env.NHK_USERNAME;
   const source = process.env.NHK_SOURCE_ID;
   const target = process.env.NHK_TARGET_MAC;
@@ -422,7 +617,9 @@ async function connectAndGetStatus(nhkPassword) {
     throw new Error("Missing NHK environment variables");
   }
 
-  const cc = crypto.randomBytes(4).toString("hex").toUpperCase();
+  const cc = crypto.randomBytes(4)
+    .toString("hex")
+    .toUpperCase();
 
   const escapeXml = value =>
     String(value).replace(/[&<>"']/g, char => ({
@@ -441,11 +638,16 @@ async function connectAndGetStatus(nhkPassword) {
   });
 
   try {
+
     await new Promise((resolve, reject) => {
+
       socket.once("secureConnect", resolve);
       socket.once("error", reject);
+
       socket.setTimeout(15000, () => {
-        reject(new Error("TLS connection timeout"));
+        reject(
+          new Error("TLS connection timeout")
+        );
       });
     });
 
@@ -453,14 +655,17 @@ async function connectAndGetStatus(nhkPassword) {
 
     const readFrame = createFrameReader(socket);
 
-    // 1. CONNECT
+    // CONNECT
+
     const connectXml =
       `<Request id="1" protocolType="NHK" protocolVersion="1.0" source="${escapeXml(source)}" target="${escapeXml(target)}" type="CONNECT" gw="production"><Authentication username="${escapeXml(username)}" cc="${cc}"/></Request>`;
 
     await writeFrame(socket, connectXml);
 
     const connectFrame = await readFrame();
-    const connectResponse = connectFrame.toString("utf8");
+
+    const connectResponse =
+      connectFrame.toString("utf8");
 
     const sc = extractAttribute(
       connectResponse,
@@ -481,14 +686,16 @@ async function connectAndGetStatus(nhkPassword) {
       );
     }
 
-    // 2. Session password
+    // SESSION PASSWORD
+
     const sessionPassword = sha256(Buffer.concat([
       hexToBuffer(nhkPassword),
       reverseBuffer(hexToBuffer(sc)),
       reverseBuffer(hexToBuffer(cc))
     ]));
 
-    // 3. STATUS
+    // STATUS
+
     const statusId = 513;
 
     const prefix =
@@ -504,7 +711,10 @@ async function connectAndGetStatus(nhkPassword) {
     const firstHash = sha256(unsignedBytes);
 
     const signature = sha256(
-      Buffer.concat([firstHash, sessionPassword])
+      Buffer.concat([
+        firstHash,
+        sessionPassword
+      ])
     ).toString("base64");
 
     const statusXml = prefix + signature + suffix;
@@ -512,7 +722,9 @@ async function connectAndGetStatus(nhkPassword) {
     await writeFrame(socket, statusXml);
 
     const statusFrame = await readFrame(10000);
-    const statusResponse = statusFrame.toString("utf8")
+
+    const statusResponse = statusFrame
+      .toString("utf8")
       .replace(/[\x02\x03]/g, "");
 
     return {
@@ -529,8 +741,12 @@ async function connectAndGetStatus(nhkPassword) {
   }
 }
 
+// =====================================================
+// NHK INFO
+// =====================================================
 
 async function connectAndGetInfo(nhkPassword) {
+
   const username = process.env.NHK_USERNAME;
   const source = process.env.NHK_SOURCE_ID;
   const target = process.env.NHK_TARGET_MAC;
@@ -539,7 +755,9 @@ async function connectAndGetInfo(nhkPassword) {
     throw new Error("Missing NHK environment variables");
   }
 
-  const cc = crypto.randomBytes(4).toString("hex").toUpperCase();
+  const cc = crypto.randomBytes(4)
+    .toString("hex")
+    .toUpperCase();
 
   const escapeXml = value =>
     String(value).replace(/[&<>"']/g, char => ({
@@ -558,15 +776,21 @@ async function connectAndGetInfo(nhkPassword) {
   });
 
   try {
+
     await new Promise((resolve, reject) => {
+
       socket.once("secureConnect", resolve);
       socket.once("error", reject);
+
       socket.setTimeout(15000, () => {
-        reject(new Error("TLS connection timeout"));
+        reject(
+          new Error("TLS connection timeout")
+        );
       });
     });
 
     socket.setTimeout(0);
+
     const readFrame = createFrameReader(socket);
 
     const connectXml =
@@ -575,12 +799,20 @@ async function connectAndGetInfo(nhkPassword) {
     await writeFrame(socket, connectXml);
 
     const connectFrame = await readFrame();
-    const connectResponse = connectFrame.toString("utf8");
 
-    const sc = extractAttribute(connectResponse, "Authentication", "sc");
+    const connectResponse =
+      connectFrame.toString("utf8");
+
+    const sc = extractAttribute(
+      connectResponse,
+      "Authentication",
+      "sc"
+    );
 
     if (!sc) {
-      throw new Error("CONNECT response missing session data");
+      throw new Error(
+        "CONNECT response missing session data"
+      );
     }
 
     const sessionPassword = sha256(Buffer.concat([
@@ -608,7 +840,10 @@ async function connectAndGetInfo(nhkPassword) {
       ])
     ).toString("base64");
 
-    await writeFrame(socket, prefix + signature + suffix);
+    await writeFrame(
+      socket,
+      prefix + signature + suffix
+    );
 
     const infoFrame = await readFrame(10000);
 
@@ -617,7 +852,9 @@ async function connectAndGetInfo(nhkPassword) {
       test: "NHK INFO VIA RENDER",
       requestId: infoId,
       responseBytes: infoFrame.length,
-      response: infoFrame.toString("utf8").replace(/[\x02\x03]/g, "")
+
+      response: infoFrame.toString("utf8")
+        .replace(/[\x02\x03]/g, "")
     };
 
   } finally {
@@ -625,8 +862,16 @@ async function connectAndGetInfo(nhkPassword) {
   }
 }
 
+// =====================================================
+// NHK CHANGE – OPEN / CLOSE / STOP
+// =====================================================
 
-async function connectAndPreviewChange(nhkPassword, action, sendToGate = false) {
+async function connectAndPreviewChange(
+  nhkPassword,
+  action,
+  sendToGate = false
+) {
+
   const username = process.env.NHK_USERNAME;
   const source = process.env.NHK_SOURCE_ID;
   const target = process.env.NHK_TARGET_MAC;
@@ -644,7 +889,9 @@ async function connectAndPreviewChange(nhkPassword, action, sendToGate = false) 
       "'": "&apos;"
     })[char]);
 
-  const cc = crypto.randomBytes(4).toString("hex").toUpperCase();
+  const cc = crypto.randomBytes(4)
+    .toString("hex")
+    .toUpperCase();
 
   const socket = tls.connect({
     host: HOST,
@@ -654,12 +901,17 @@ async function connectAndPreviewChange(nhkPassword, action, sendToGate = false) 
   });
 
   try {
+
     await new Promise((resolve, reject) => {
+
       socket.once("secureConnect", resolve);
       socket.once("error", reject);
-      socket.setTimeout(15000, () =>
-        reject(new Error("TLS connection timeout"))
-      );
+
+      socket.setTimeout(15000, () => {
+        reject(
+          new Error("TLS connection timeout")
+        );
+      });
     });
 
     socket.setTimeout(0);
@@ -672,7 +924,9 @@ async function connectAndPreviewChange(nhkPassword, action, sendToGate = false) 
     await writeFrame(socket, connectXml);
 
     const connectFrame = await readFrame();
-    const connectResponse = connectFrame.toString("utf8");
+
+    const connectResponse =
+      connectFrame.toString("utf8");
 
     const sc = extractAttribute(
       connectResponse,
@@ -681,7 +935,9 @@ async function connectAndPreviewChange(nhkPassword, action, sendToGate = false) 
     );
 
     if (!sc) {
-      throw new Error("CONNECT response missing session data");
+      throw new Error(
+        "CONNECT response missing session data"
+      );
     }
 
     const sessionPassword = sha256(Buffer.concat([
@@ -703,139 +959,222 @@ async function connectAndPreviewChange(nhkPassword, action, sendToGate = false) 
       sessionPassword
     ])).toString("base64");
 
-const xml = prefix + signature + "</Sign></Request>";
+    const xml =
+      prefix + signature + "</Sign></Request>";
 
-let response = null;
+    let response = null;
 
-if (sendToGate) {
-  socket.setTimeout(15000, () =>
-    socket.destroy(new Error("NHK CHANGE response timeout"))
-  );
+    if (sendToGate) {
 
-  await writeFrame(socket, xml);
+      socket.setTimeout(15000, () =>
+        socket.destroy(
+          new Error("NHK CHANGE response timeout")
+        )
+      );
 
-  const responseFrame = await readFrame();
-  socket.setTimeout(0);
+      await writeFrame(socket, xml);
 
-  response = responseFrame.toString("utf8");
-}
+      const responseFrame = await readFrame();
 
-return {
-  success: true,
-  test: sendToGate ? "NHK CHANGE SENT" : "NHK CHANGE PREVIEW",
-  action,
-  requestId: 513,
-  sentToGate: sendToGate,
-  signatureGenerated: true,
-  responseBytes: response ? Buffer.byteLength(response, "utf8") : 0,
-  response,
-  xml: sendToGate ? undefined : xml
-};
+      socket.setTimeout(0);
+
+      response = responseFrame.toString("utf8");
+    }
+
+    return {
+      success: true,
+
+      test: sendToGate
+        ? "NHK CHANGE SENT"
+        : "NHK CHANGE PREVIEW",
+
+      action,
+      requestId: 513,
+      sentToGate: sendToGate,
+      signatureGenerated: true,
+
+      responseBytes: response
+        ? Buffer.byteLength(response, "utf8")
+        : 0,
+
+      response,
+
+      xml: sendToGate
+        ? undefined
+        : xml
+    };
 
   } finally {
     socket.destroy();
   }
 }
 
-
-
-
-
-
-
+// =====================================================
+// TEST PAGE
+// =====================================================
 
 const page = `<!doctype html>
 <html>
-<head><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Nice Relay Test</title></head>
+<head>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nice Relay Test</title>
+</head>
+
 <body style="font-family:Arial;max-width:500px;margin:40px auto;padding:15px">
+
 <h2>Nice NHK CONNECT test</h2>
+
 <p>Enter your relay secret. It will be sent only to this server.</p>
+
 <input id="secret" type="password" placeholder="RELAY_SECRET"
 style="width:100%;padding:12px;box-sizing:border-box">
+
 <button onclick="run()" style="margin-top:12px;padding:12px">
-Run NHK CONNECT test</button>
+Run NHK CONNECT test
+</button>
+
 <button onclick="runLogs()" style="margin-top:12px;padding:12px">
-Run NHK LOGS test</button>
+Run NHK LOGS test
+</button>
+
 <button onclick="runStatus()" style="margin-top:12px;padding:12px">
-Run NHK STATUS test</button>
+Run NHK STATUS test
+</button>
+
 <button onclick="runInfo()" style="margin-top:12px;padding:12px">
-Run NHK INFO test</button>
+Run NHK INFO test
+</button>
+
 <button onclick="runPreviewChange()" style="margin-top:12px;padding:12px">
-Run NHK CHANGE PREVIEW</button>
+Run NHK CHANGE PREVIEW
+</button>
+
 <button onclick="runRealChange('open')"
-  style="margin-top:12px;padding:12px;background:#b42318;color:white">
-  SEND REAL OPEN COMMAND</button>
+style="margin-top:12px;padding:12px;background:#b42318;color:white">
+SEND REAL OPEN COMMAND
+</button>
+
 <pre id="result" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+
 <script>
+
 async function run() {
+
  const secret = document.getElementById("secret").value;
  const out = document.getElementById("result");
+
  out.textContent = "Testing...";
+
  try {
+
   const r = await fetch("/api/test-connect", {
    method: "POST",
-   headers: { "x-relay-secret": secret }
+   headers: {
+    "x-relay-secret": secret
+   }
   });
-  out.textContent = JSON.stringify(await r.json(), null, 2);
+
+  out.textContent = JSON.stringify(
+   await r.json(),
+   null,
+   2
+  );
+
  } catch(e) {
   out.textContent = String(e);
  }
 }
 
 async function runLogs() {
+
  const secret = document.getElementById("secret").value;
  const out = document.getElementById("result");
+
  out.textContent = "Testing NHK LOGS...";
+
  try {
+
   const r = await fetch("/api/test-logs", {
    method: "POST",
-   headers: { "x-relay-secret": secret }
+   headers: {
+    "x-relay-secret": secret
+   }
   });
-  out.textContent = JSON.stringify(await r.json(), null, 2);
+
+  out.textContent = JSON.stringify(
+   await r.json(),
+   null,
+   2
+  );
+
  } catch(e) {
   out.textContent = String(e);
  }
 }
 
-
 async function runStatus() {
+
  const secret = document.getElementById("secret").value;
  const out = document.getElementById("result");
+
  out.textContent = "Testing NHK STATUS...";
+
  try {
+
   const r = await fetch("/api/test-status", {
    method: "POST",
-   headers: { "x-relay-secret": secret }
+   headers: {
+    "x-relay-secret": secret
+   }
   });
-  out.textContent = JSON.stringify(await r.json(), null, 2);
+
+  out.textContent = JSON.stringify(
+   await r.json(),
+   null,
+   2
+  );
+
  } catch(e) {
   out.textContent = String(e);
  }
 }
 
 async function runInfo() {
+
  const secret = document.getElementById("secret").value;
  const out = document.getElementById("result");
+
  out.textContent = "Testing NHK INFO...";
+
  try {
+
   const r = await fetch("/api/test-info", {
    method: "POST",
-   headers: { "x-relay-secret": secret }
+   headers: {
+    "x-relay-secret": secret
+   }
   });
-  out.textContent = JSON.stringify(await r.json(), null, 2);
+
+  out.textContent = JSON.stringify(
+   await r.json(),
+   null,
+   2
+  );
+
  } catch(e) {
   out.textContent = String(e);
  }
 }
 
 async function runPreviewChange() {
+
   const secret = document.getElementById("secret").value;
   const out = document.getElementById("result");
 
   out.textContent = "Generating NHK CHANGE preview...";
 
   try {
+
     const r = await fetch("/api/preview-change", {
       method: "POST",
       headers: {
@@ -855,6 +1194,7 @@ async function runPreviewChange() {
 }
 
 async function runRealChange(action) {
+
   if (!confirm(
     "Naozaj odoslať príkaz " + action.toUpperCase() +
     " na fyzickú bránu?"
@@ -866,6 +1206,7 @@ async function runRealChange(action) {
   out.textContent = "Sending NHK CHANGE command...";
 
   try {
+
     const r = await fetch("/api/change/" + action, {
       method: "POST",
       headers: {
@@ -884,17 +1225,28 @@ async function runRealChange(action) {
   }
 }
 
-
-
-
-
 </script>
-</body></html>`;
+</body>
+</html>`;
+
+// =====================================================
+// HTTP SERVER
+// =====================================================
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, "http://localhost");
 
-  if (req.method === "GET" && url.pathname === "/") {
+  const url = new URL(
+    req.url,
+    "http://localhost"
+  );
+
+  // ROOT
+
+  if (
+    req.method === "GET" &&
+    url.pathname === "/"
+  ) {
+
     return json(res, 200, {
       success: true,
       service: "nice-relay",
@@ -902,17 +1254,38 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
-  if (req.method === "GET" && url.pathname === "/test-connect") {
-    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+  // TEST PAGE
+
+  if (
+    req.method === "GET" &&
+    url.pathname === "/test-connect"
+  ) {
+
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8"
+    });
+
     return res.end(page);
   }
 
-  if (req.method === "POST" && url.pathname === "/api/test-connect") {
+  // =================================================
+  // TEST CONNECT
+  // =================================================
+
+  if (
+    req.method === "POST" &&
+    url.pathname === "/api/test-connect"
+  ) {
+
     if (!authorized(req)) {
-      return json(res, 401, { success: false, error: "Unauthorized" });
+      return json(res, 401, {
+        success: false,
+        error: "Unauthorized"
+      });
     }
 
     try {
+
       const nhkPassword = await getNhkPassword();
 
       const username = process.env.NHK_USERNAME;
@@ -920,10 +1293,14 @@ const server = http.createServer(async (req, res) => {
       const target = process.env.NHK_TARGET_MAC;
 
       if (!username || !source || !target) {
-        throw new Error("Missing NHK environment variables");
+        throw new Error(
+          "Missing NHK environment variables"
+        );
       }
 
-      const cc = crypto.randomBytes(4).toString("hex").toUpperCase();
+      const cc = crypto.randomBytes(4)
+        .toString("hex")
+        .toUpperCase();
 
       const escapeXml = value =>
         String(value).replace(/[&<>"']/g, char => ({
@@ -937,7 +1314,9 @@ const server = http.createServer(async (req, res) => {
       const xml =
         `<Request id="1" protocolType="NHK" protocolVersion="1.0" source="${escapeXml(source)}" target="${escapeXml(target)}" type="CONNECT" gw="production"><Authentication username="${escapeXml(username)}" cc="${cc}"/></Request>`;
 
-      const result = await connectAndSend(xml);
+      const result = await runNhkExclusive(
+        () => connectAndSend(xml)
+      );
 
       return json(res, 200, {
         success: true,
@@ -951,6 +1330,7 @@ const server = http.createServer(async (req, res) => {
       });
 
     } catch (error) {
+
       return json(res, 500, {
         success: false,
         test: "NHK CONNECT VIA RENDER",
@@ -959,8 +1339,15 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  
-  if (req.method === "POST" && url.pathname === "/api/test-logs") {
+  // =================================================
+  // TEST LOGS
+  // =================================================
+
+  if (
+    req.method === "POST" &&
+    url.pathname === "/api/test-logs"
+  ) {
+
     if (!authorized(req)) {
       return json(res, 401, {
         success: false,
@@ -969,13 +1356,17 @@ const server = http.createServer(async (req, res) => {
     }
 
     try {
+
       const nhkPassword = await getNhkPassword();
 
-      const result = await connectAndGetLogs(nhkPassword);
+      const result = await runNhkExclusive(
+        () => connectAndGetLogs(nhkPassword)
+      );
 
       return json(res, 200, result);
 
     } catch (error) {
+
       return json(res, 500, {
         success: false,
         test: "NHK LOGS VIA RENDER",
@@ -984,10 +1375,15 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // =================================================
+  // TEST STATUS
+  // =================================================
 
-  
- 
-  if (req.method === "POST" && url.pathname === "/api/test-status") {
+  if (
+    req.method === "POST" &&
+    url.pathname === "/api/test-status"
+  ) {
+
     if (!authorized(req)) {
       return json(res, 401, {
         success: false,
@@ -996,12 +1392,13 @@ const server = http.createServer(async (req, res) => {
     }
 
     try {
-      const nhkPassword = await getNhkPassword();
-      const result = await connectAndGetStatus(nhkPassword);
+
+      const result = await getStatusExclusive();
 
       return json(res, 200, result);
 
     } catch (error) {
+
       return json(res, 500, {
         success: false,
         test: "NHK STATUS VIA RENDER",
@@ -1010,94 +1407,139 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  
-if (req.method === "POST" && url.pathname === "/api/test-info") {
-  if (!authorized(req)) {
-    return json(res, 401, {
-      success: false,
-      error: "Unauthorized"
-    });
+  // =================================================
+  // TEST INFO
+  // =================================================
+
+  if (
+    req.method === "POST" &&
+    url.pathname === "/api/test-info"
+  ) {
+
+    if (!authorized(req)) {
+      return json(res, 401, {
+        success: false,
+        error: "Unauthorized"
+      });
+    }
+
+    try {
+
+      const nhkPassword = await getNhkPassword();
+
+      const result = await runNhkExclusive(
+        () => connectAndGetInfo(nhkPassword)
+      );
+
+      return json(res, 200, result);
+
+    } catch (error) {
+
+      return json(res, 500, {
+        success: false,
+        test: "NHK INFO VIA RENDER",
+        error: error.message
+      });
+    }
   }
 
-  try {
-    const nhkPassword = await getNhkPassword();
-    const result = await connectAndGetInfo(nhkPassword);
-    return json(res, 200, result);
+  // =================================================
+  // PREVIEW CHANGE
+  // =================================================
 
-  } catch (error) {
-    return json(res, 500, {
-      success: false,
-      test: "NHK INFO VIA RENDER",
-      error: error.message
-    });
-  }
-}
+  if (
+    req.method === "POST" &&
+    url.pathname === "/api/preview-change"
+  ) {
 
-if (req.method === "POST" && url.pathname === "/api/preview-change") {
-  if (!authorized(req)) {
-    return json(res, 401, {
-      success: false,
-      error: "Unauthorized"
-    });
-  }
+    if (!authorized(req)) {
+      return json(res, 401, {
+        success: false,
+        error: "Unauthorized"
+      });
+    }
 
-  try {
-    const nhkPassword = await getNhkPassword();
+    try {
 
-    const result = await connectAndPreviewChange(
-      nhkPassword,
-      "open"
-    );
+      const nhkPassword = await getNhkPassword();
 
-    return json(res, 200, result);
+      const result = await runNhkExclusive(
+        () => connectAndPreviewChange(
+          nhkPassword,
+          "open"
+        )
+      );
 
-  } catch (error) {
-    return json(res, 500, {
-      success: false,
-      test: "NHK CHANGE PREVIEW",
-      error: error.message
-    });
-  }
-}
+      return json(res, 200, result);
 
-const changeMatch = url.pathname.match(
-  /^\/api\/change\/(open|close|stop)$/
-);
+    } catch (error) {
 
-if (req.method === "POST" && changeMatch) {
-  if (!authorized(req)) {
-    return json(res, 401, {
-      success: false,
-      error: "Unauthorized"
-    });
+      return json(res, 500, {
+        success: false,
+        test: "NHK CHANGE PREVIEW",
+        error: error.message
+      });
+    }
   }
 
-  try {
-    const nhkPassword = await getNhkPassword();
+  // =================================================
+  // REAL CHANGE – OPEN / CLOSE / STOP
+  // =================================================
 
-    const result = await connectAndPreviewChange(
-      nhkPassword,
-      changeMatch[1],
-      true
-    );
+  const changeMatch = url.pathname.match(
+    /^\/api\/change\/(open|close|stop)$/
+  );
 
-    return json(res, 200, result);
+  if (
+    req.method === "POST" &&
+    changeMatch
+  ) {
 
-  } catch (error) {
-    return json(res, 500, {
-      success: false,
-      test: "NHK CHANGE SENT",
-      error: error.message
-    });
+    if (!authorized(req)) {
+      return json(res, 401, {
+        success: false,
+        error: "Unauthorized"
+      });
+    }
+
+    try {
+
+      const nhkPassword = await getNhkPassword();
+
+      const result = await runNhkExclusive(
+        () => connectAndPreviewChange(
+          nhkPassword,
+          changeMatch[1],
+          true
+        )
+      );
+
+      return json(res, 200, result);
+
+    } catch (error) {
+
+      return json(res, 500, {
+        success: false,
+        test: "NHK CHANGE SENT",
+        error: error.message
+      });
+    }
   }
-}
 
-  
+  // NOT FOUND
 
-  return json(res, 404, { success: false, error: "Not found" });
+  return json(res, 404, {
+    success: false,
+    error: "Not found"
+  });
 });
 
+// =====================================================
+// START SERVER
+// =====================================================
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`Nice relay listening on port ${PORT}`);
+  console.log(
+    `Nice relay listening on port ${PORT}`
+  );
 });
