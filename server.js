@@ -721,32 +721,6 @@ const server = http.createServer(async (req, res) => {
   return json(res, 404, { success: false, error: "Not found" });
 });
 
-});
-
-
-  if (req.method === "POST" && url.pathname === "/api/test-status") {
-    if (!authorized(req)) {
-      return json(res, 401, {
-        success: false,
-        error: "Unauthorized"
-      });
-    }
-
-    try {
-      const nhkPassword = await getNhkPassword();
-      const result = await connectAndGetStatus(nhkPassword);
-
-      return json(res, 200, result);
-
-    } catch (error) {
-      return json(res, 500, {
-        success: false,
-        test: "NHK STATUS VIA RENDER",
-        error: error.message
-      });
-    }
-  }
-
 
 server.listen(PORT, "0.0.0.0", () => {
   console.log(`Nice relay listening on port ${PORT}`);
