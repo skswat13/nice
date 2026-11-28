@@ -530,6 +530,104 @@ async function connectAndGetStatus(nhkPassword) {
 }
 
 
+async function connectAndGetInfo(nhkPassword) {
+  const username = process.env.NHK_USERNAME;
+  const source = process.env.NHK_SOURCE_ID;
+  const target = process.env.NHK_TARGET_MAC;
+
+  if (!username || !source || !target) {
+    throw new Error("Missing NHK environment variables");
+  }
+
+  const cc = crypto.randomBytes(4).toString("hex").toUpperCase();
+
+  const escapeXml = value =>
+    String(value).replace(/[&<>"']/g, char => ({
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&apos;"
+    })[char]);
+
+  const socket = tls.connect({
+    host: HOST,
+    port: NICE_PORT,
+    servername: HOST,
+    rejectUnauthorized: false
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      socket.once("secureConnect", resolve);
+      socket.once("error", reject);
+      socket.setTimeout(15000, () => {
+        reject(new Error("TLS connection timeout"));
+      });
+    });
+
+    socket.setTimeout(0);
+    const readFrame = createFrameReader(socket);
+
+    const connectXml =
+      `<Request id="1" protocolType="NHK" protocolVersion="1.0" source="${escapeXml(source)}" target="${escapeXml(target)}" type="CONNECT" gw="production"><Authentication username="${escapeXml(username)}" cc="${cc}"/></Request>`;
+
+    await writeFrame(socket, connectXml);
+
+    const connectFrame = await readFrame();
+    const connectResponse = connectFrame.toString("utf8");
+
+    const sc = extractAttribute(connectResponse, "Authentication", "sc");
+
+    if (!sc) {
+      throw new Error("CONNECT response missing session data");
+    }
+
+    const sessionPassword = sha256(Buffer.concat([
+      hexToBuffer(nhkPassword),
+      reverseBuffer(hexToBuffer(sc)),
+      reverseBuffer(hexToBuffer(cc))
+    ]));
+
+    const infoId = 513;
+
+    const prefix =
+      `<Request id="${infoId}" protocolType="NHK" protocolVersion="1.0" source="${escapeXml(source)}" target="${escapeXml(target)}" type="INFO" gw="production"><Sign>`;
+
+    const suffix = `</Sign></Request>`;
+
+    const unsignedBytes = Buffer.from(
+      prefix.substring(0, prefix.indexOf("<Sign>")),
+      "utf8"
+    );
+
+    const signature = sha256(
+      Buffer.concat([
+        sha256(unsignedBytes),
+        sessionPassword
+      ])
+    ).toString("base64");
+
+    await writeFrame(socket, prefix + signature + suffix);
+
+    const infoFrame = await readFrame(10000);
+
+    return {
+      success: true,
+      test: "NHK INFO VIA RENDER",
+      requestId: infoId,
+      responseBytes: infoFrame.length,
+      response: infoFrame.toString("utf8").replace(/[\x02\x03]/g, "")
+    };
+
+  } finally {
+    socket.destroy();
+  }
+}
+
+
+
+
 
 
 
@@ -548,6 +646,8 @@ Run NHK CONNECT test</button>
 Run NHK LOGS test</button>
 <button onclick="runStatus()" style="margin-top:12px;padding:12px">
 Run NHK STATUS test</button>
+<button onclick="runInfo()" style="margin-top:12px;padding:12px">
+Run NHK INFO test</button>
 <pre id="result" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
 <script>
 async function run() {
@@ -587,6 +687,21 @@ async function runStatus() {
  out.textContent = "Testing NHK STATUS...";
  try {
   const r = await fetch("/api/test-status", {
+   method: "POST",
+   headers: { "x-relay-secret": secret }
+  });
+  out.textContent = JSON.stringify(await r.json(), null, 2);
+ } catch(e) {
+  out.textContent = String(e);
+ }
+}
+
+async function runInfo() {
+ const secret = document.getElementById("secret").value;
+ const out = document.getElementById("result");
+ out.textContent = "Testing NHK INFO...";
+ try {
+  const r = await fetch("/api/test-info", {
    method: "POST",
    headers: { "x-relay-secret": secret }
   });
@@ -717,6 +832,30 @@ const server = http.createServer(async (req, res) => {
       });
     }
   }
+
+  
+if (req.method === "POST" && url.pathname === "/api/test-info") {
+  if (!authorized(req)) {
+    return json(res, 401, {
+      success: false,
+      error: "Unauthorized"
+    });
+  }
+
+  try {
+    const nhkPassword = await getNhkPassword();
+    const result = await connectAndGetInfo(nhkPassword);
+    return json(res, 200, result);
+
+  } catch (error) {
+    return json(res, 500, {
+      success: false,
+      test: "NHK INFO VIA RENDER",
+      error: error.message
+    });
+  }
+}
+
 
   return json(res, 404, { success: false, error: "Not found" });
 });
