@@ -1,5 +1,5 @@
 
-const https = require("https");
+const http = require("http");
 const tls = require("tls");
 const net = require("net");
 
@@ -7,7 +7,7 @@ const PORT = process.env.PORT || 3000;
 const HOST = "integration.niceappdomain.com";
 const NICE_PORT = 7890;
 
-const server = https.createServer((req, res) => {
+const server = http.createServer((req, res) => {
   if (req.url === "/") {
     res.writeHead(200, { "Content-Type": "application/json" });
     return res.end(JSON.stringify({
