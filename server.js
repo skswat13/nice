@@ -626,7 +626,7 @@ async function connectAndGetInfo(nhkPassword) {
 }
 
 
-async function connectAndPreviewChange(nhkPassword, action) {
+async function connectAndPreviewChange(nhkPassword, action, sendToGate = false) {
   const username = process.env.NHK_USERNAME;
   const source = process.env.NHK_SOURCE_ID;
   const target = process.env.NHK_TARGET_MAC;
@@ -703,17 +703,34 @@ async function connectAndPreviewChange(nhkPassword, action) {
       sessionPassword
     ])).toString("base64");
 
-    const xml = prefix + signature + "</Sign></Request>";
+const xml = prefix + signature + "</Sign></Request>";
 
-    return {
-      success: true,
-      test: "NHK CHANGE PREVIEW",
-      action,
-      requestId: 513,
-      sentToGate: false,
-      signatureGenerated: true,
-      xml
-    };
+let response = null;
+
+if (sendToGate) {
+  socket.setTimeout(15000, () =>
+    socket.destroy(new Error("NHK CHANGE response timeout"))
+  );
+
+  await writeFrame(socket, xml);
+
+  const responseFrame = await readFrame();
+  socket.setTimeout(0);
+
+  response = responseFrame.toString("utf8");
+}
+
+return {
+  success: true,
+  test: sendToGate ? "NHK CHANGE SENT" : "NHK CHANGE PREVIEW",
+  action,
+  requestId: 513,
+  sentToGate: sendToGate,
+  signatureGenerated: true,
+  responseBytes: response ? Buffer.byteLength(response, "utf8") : 0,
+  response,
+  xml: sendToGate ? undefined : xml
+};
 
   } finally {
     socket.destroy();
@@ -746,6 +763,9 @@ Run NHK STATUS test</button>
 Run NHK INFO test</button>
 <button onclick="runPreviewChange()" style="margin-top:12px;padding:12px">
 Run NHK CHANGE PREVIEW</button>
+<button onclick="runRealChange('open')"
+  style="margin-top:12px;padding:12px;background:#b42318;color:white">
+  SEND REAL OPEN COMMAND</button>
 <pre id="result" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
 <script>
 async function run() {
@@ -833,6 +853,37 @@ async function runPreviewChange() {
     out.textContent = String(e);
   }
 }
+
+async function runRealChange(action) {
+  if (!confirm(
+    "Naozaj odoslať príkaz " + action.toUpperCase() +
+    " na fyzickú bránu?"
+  )) return;
+
+  const secret = document.getElementById("secret").value;
+  const out = document.getElementById("result");
+
+  out.textContent = "Sending NHK CHANGE command...";
+
+  try {
+    const r = await fetch("/api/change/" + action, {
+      method: "POST",
+      headers: {
+        "x-relay-secret": secret
+      }
+    });
+
+    out.textContent = JSON.stringify(
+      await r.json(),
+      null,
+      2
+    );
+
+  } catch (e) {
+    out.textContent = String(e);
+  }
+}
+
 
 
 
@@ -1009,6 +1060,39 @@ if (req.method === "POST" && url.pathname === "/api/preview-change") {
   }
 }
 
+const changeMatch = url.pathname.match(
+  /^\/api\/change\/(open|close|stop)$/
+);
+
+if (req.method === "POST" && changeMatch) {
+  if (!authorized(req)) {
+    return json(res, 401, {
+      success: false,
+      error: "Unauthorized"
+    });
+  }
+
+  try {
+    const nhkPassword = await getNhkPassword();
+
+    const result = await connectAndPreviewChange(
+      nhkPassword,
+      changeMatch[1],
+      true
+    );
+
+    return json(res, 200, result);
+
+  } catch (error) {
+    return json(res, 500, {
+      success: false,
+      test: "NHK CHANGE SENT",
+      error: error.message
+    });
+  }
+}
+
+  
 
   return json(res, 404, { success: false, error: "Not found" });
 });
