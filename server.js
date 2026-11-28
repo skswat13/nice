@@ -744,6 +744,8 @@ Run NHK LOGS test</button>
 Run NHK STATUS test</button>
 <button onclick="runInfo()" style="margin-top:12px;padding:12px">
 Run NHK INFO test</button>
+<button onclick="runPreviewChange()" style="margin-top:12px;padding:12px">
+Run NHK CHANGE PREVIEW</button>
 <pre id="result" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
 <script>
 async function run() {
@@ -806,6 +808,34 @@ async function runInfo() {
   out.textContent = String(e);
  }
 }
+
+async function runPreviewChange() {
+  const secret = document.getElementById("secret").value;
+  const out = document.getElementById("result");
+
+  out.textContent = "Generating NHK CHANGE preview...";
+
+  try {
+    const r = await fetch("/api/preview-change", {
+      method: "POST",
+      headers: {
+        "x-relay-secret": secret
+      }
+    });
+
+    out.textContent = JSON.stringify(
+      await r.json(),
+      null,
+      2
+    );
+
+  } catch (e) {
+    out.textContent = String(e);
+  }
+}
+
+
+
 
 </script>
 </body></html>`;
