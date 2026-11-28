@@ -375,7 +375,11 @@ async function connectAndGetLogs(nhkPassword) {
     const suffix = `</Sign></Request>`;
 
     // Podpis: BASE64(SHA256(SHA256(XML pred Sign) + sessionPassword))
-    const unsignedBytes = Buffer.from(prefix, "utf8");
+    const signPosition = prefix.indexOf("<Sign>");
+const unsignedBytes = Buffer.from(
+  prefix.substring(0, signPosition),
+  "utf8"
+);
     const firstHash = sha256(unsignedBytes);
     const signature = sha256(
       Buffer.concat([firstHash, sessionPassword])
