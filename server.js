@@ -626,6 +626,102 @@ async function connectAndGetInfo(nhkPassword) {
 }
 
 
+async function connectAndPreviewChange(nhkPassword, action) {
+  const username = process.env.NHK_USERNAME;
+  const source = process.env.NHK_SOURCE_ID;
+  const target = process.env.NHK_TARGET_MAC;
+
+  if (!["open", "close", "stop"].includes(action)) {
+    throw new Error("Invalid DoorAction");
+  }
+
+  const escapeXml = value =>
+    String(value).replace(/[&<>"']/g, char => ({
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&apos;"
+    })[char]);
+
+  const cc = crypto.randomBytes(4).toString("hex").toUpperCase();
+
+  const socket = tls.connect({
+    host: HOST,
+    port: NICE_PORT,
+    servername: HOST,
+    rejectUnauthorized: false
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      socket.once("secureConnect", resolve);
+      socket.once("error", reject);
+      socket.setTimeout(15000, () =>
+        reject(new Error("TLS connection timeout"))
+      );
+    });
+
+    socket.setTimeout(0);
+
+    const readFrame = createFrameReader(socket);
+
+    const connectXml =
+      `<Request id="1" protocolType="NHK" protocolVersion="1.0" source="${escapeXml(source)}" target="${escapeXml(target)}" type="CONNECT" gw="production"><Authentication username="${escapeXml(username)}" cc="${cc}"/></Request>`;
+
+    await writeFrame(socket, connectXml);
+
+    const connectFrame = await readFrame();
+    const connectResponse = connectFrame.toString("utf8");
+
+    const sc = extractAttribute(
+      connectResponse,
+      "Authentication",
+      "sc"
+    );
+
+    if (!sc) {
+      throw new Error("CONNECT response missing session data");
+    }
+
+    const sessionPassword = sha256(Buffer.concat([
+      hexToBuffer(nhkPassword),
+      reverseBuffer(hexToBuffer(sc)),
+      reverseBuffer(hexToBuffer(cc))
+    ]));
+
+    const prefix =
+      `<Request id="513" protocolType="NHK" protocolVersion="1.0" source="${escapeXml(source)}" target="${escapeXml(target)}" type="CHANGE" gw="production"><Interface/><Devices><Device id="1"><Services><DoorAction>${action}</DoorAction></Services></Device></Devices><Sign>`;
+
+    const unsignedBytes = Buffer.from(
+      prefix.substring(0, prefix.indexOf("<Sign>")),
+      "utf8"
+    );
+
+    const signature = sha256(Buffer.concat([
+      sha256(unsignedBytes),
+      sessionPassword
+    ])).toString("base64");
+
+    const xml = prefix + signature + "</Sign></Request>";
+
+    return {
+      success: true,
+      test: "NHK CHANGE PREVIEW",
+      action,
+      requestId: 513,
+      sentToGate: false,
+      signatureGenerated: true,
+      xml
+    };
+
+  } finally {
+    socket.destroy();
+  }
+}
+
+
+
 
 
 
@@ -851,6 +947,33 @@ if (req.method === "POST" && url.pathname === "/api/test-info") {
     return json(res, 500, {
       success: false,
       test: "NHK INFO VIA RENDER",
+      error: error.message
+    });
+  }
+}
+
+if (req.method === "POST" && url.pathname === "/api/preview-change") {
+  if (!authorized(req)) {
+    return json(res, 401, {
+      success: false,
+      error: "Unauthorized"
+    });
+  }
+
+  try {
+    const nhkPassword = await getNhkPassword();
+
+    const result = await connectAndPreviewChange(
+      nhkPassword,
+      "open"
+    );
+
+    return json(res, 200, result);
+
+  } catch (error) {
+    return json(res, 500, {
+      success: false,
+      test: "NHK CHANGE PREVIEW",
       error: error.message
     });
   }
