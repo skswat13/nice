@@ -337,70 +337,122 @@ function reverseBuffer(buffer) {
 // NHK FRAME READER
 // =====================================================
 
-function createFrameReader(socket) {
 
+function isT4EventFrame(frame) {
+  const xml = frame.toString("utf8")
+    .replace(/[\x02\x03]/g, "");
+
+  return /<Event\b[^>]*\btype=["']T4_EVENT["']/i.test(xml);
+}
+
+function isNhkResponseFrame(frame, expectedType, expectedId) {
+  const xml = frame.toString("utf8")
+    .replace(/[\x02\x03]/g, "")
+    .trim();
+
+  if (!/^<Response\b/i.test(xml)) return false;
+
+  const type = extractAttribute(xml, "Response", "type");
+  const id = extractAttribute(xml, "Response", "id");
+
+  if (expectedType && type !== expectedType) return false;
+  if (expectedId && id !== String(expectedId)) return false;
+
+  return true;
+}
+
+function createFrameReader(socket) {
   let buffer = Buffer.alloc(0);
   const waiters = [];
+  const pendingFrames = [];
+
+  function deliverFrame(frame) {
+    // T4_EVENT nie je odpoveď na našu požiadavku.
+    // Neodovzdávame ho čakajúcemu CONNECT/STATUS/CHANGE.
+    if (isT4EventFrame(frame)) {
+      return;
+    }
+
+    const index = waiters.findIndex(waiter =>
+      !waiter.predicate || waiter.predicate(frame)
+    );
+
+    if (index >= 0) {
+      const waiter = waiters.splice(index, 1)[0];
+      clearTimeout(waiter.timer);
+      waiter.resolve(frame);
+      return;
+    }
+
+    // Iné odpovede si ponecháme pre prípad,
+    // že na ne bude čakať nasledujúca požiadavka.
+    pendingFrames.push(frame);
+
+    if (pendingFrames.length > 20) {
+      pendingFrames.shift();
+    }
+  }
 
   function flush() {
-
-    while (waiters.length) {
-
+    while (true) {
       const start = buffer.indexOf(0x02);
-      const end = buffer.indexOf(0x03);
 
-      if (start < 0 || end < start) return;
+      if (start < 0) {
+        buffer = Buffer.alloc(0);
+        return;
+      }
 
-      const frame = buffer.subarray(
-        start,
-        end + 1
-      );
+      if (start > 0) {
+        buffer = buffer.subarray(start);
+      }
 
+      const end = buffer.indexOf(0x03, 1);
+
+      if (end < 0) return;
+
+      const frame = Buffer.from(buffer.subarray(0, end + 1));
       buffer = buffer.subarray(end + 1);
 
-      const waiter = waiters.shift();
-
-      clearTimeout(waiter.timer);
-
-      waiter.resolve(frame);
+      deliverFrame(frame);
     }
   }
 
   socket.on("data", chunk => {
-
-    buffer = Buffer.concat([
-      buffer,
-      chunk
-    ]);
-
+    buffer = Buffer.concat([buffer, chunk]);
     flush();
   });
 
-  return function readFrame(timeoutMs = 7000) {
-
+  return function readFrame(timeoutMs = 7000, predicate = null) {
     return new Promise((resolve, reject) => {
+
+      const pendingIndex = pendingFrames.findIndex(frame =>
+        !predicate || predicate(frame)
+      );
+
+      if (pendingIndex >= 0) {
+        const frame = pendingFrames.splice(pendingIndex, 1)[0];
+        resolve(frame);
+        return;
+      }
 
       const waiter = {
         resolve,
-
-        timer: setTimeout(() => {
-
-          const index = waiters.indexOf(waiter);
-
-          if (index >= 0) {
-            waiters.splice(index, 1);
-          }
-
-          reject(
-            new Error("NHK response timeout")
-          );
-
-        }, timeoutMs)
+        reject,
+        predicate,
+        timer: null
       };
 
-      waiters.push(waiter);
+      waiter.timer = setTimeout(() => {
+        const index = waiters.indexOf(waiter);
 
-      flush();
+        if (index >= 0) {
+          waiters.splice(index, 1);
+        }
+
+        reject(new Error("NHK response timeout"));
+      }, timeoutMs);
+
+      waiters.push(waiter);
     });
   };
 }
@@ -508,7 +560,10 @@ async function connectAndGetLogs(nhkPassword) {
 
     await writeFrame(socket, connectXml);
 
-    const connectFrame = await readFrame();
+    const connectFrame = await readFrame(
+  7000,
+  frame => isNhkResponseFrame(frame, "CONNECT", "1")
+);
 
     const connectResponse =
       connectFrame.toString("utf8");
@@ -569,7 +624,10 @@ async function connectAndGetLogs(nhkPassword) {
 
     await writeFrame(socket, logsXml);
 
-    const logsFrame = await readFrame(10000);
+    const logsFrame = await readFrame(
+  10000,
+  frame => isNhkResponseFrame(frame, "LOGS", String(logsId))
+);
 
     const logsResponse =
       logsFrame.toString("utf8");
@@ -662,7 +720,10 @@ async function connectAndGetStatus(nhkPassword) {
 
     await writeFrame(socket, connectXml);
 
-    const connectFrame = await readFrame();
+    const connectFrame = await readFrame(
+  7000,
+  frame => isNhkResponseFrame(frame, "CONNECT", "1")
+);
 
     const connectResponse =
       connectFrame.toString("utf8");
@@ -721,7 +782,10 @@ async function connectAndGetStatus(nhkPassword) {
 
     await writeFrame(socket, statusXml);
 
-    const statusFrame = await readFrame(10000);
+    const statusFrame = await readFrame(
+  10000,
+  frame => isNhkResponseFrame(frame, "STATUS", String(statusId))
+);
 
     const statusResponse = statusFrame
       .toString("utf8")
@@ -798,7 +862,10 @@ async function connectAndGetInfo(nhkPassword) {
 
     await writeFrame(socket, connectXml);
 
-    const connectFrame = await readFrame();
+    const connectFrame = await readFrame(
+  7000,
+  frame => isNhkResponseFrame(frame, "CONNECT", "1")
+);
 
     const connectResponse =
       connectFrame.toString("utf8");
@@ -845,7 +912,10 @@ async function connectAndGetInfo(nhkPassword) {
       prefix + signature + suffix
     );
 
-    const infoFrame = await readFrame(10000);
+    const infoFrame = await readFrame(
+  10000,
+  frame => isNhkResponseFrame(frame, "INFO", String(infoId))
+);
 
     return {
       success: true,
@@ -923,7 +993,10 @@ async function connectAndPreviewChange(
 
     await writeFrame(socket, connectXml);
 
-    const connectFrame = await readFrame();
+    const connectFrame = await readFrame(
+  7000,
+  frame => isNhkResponseFrame(frame, "CONNECT", "1")
+);
 
     const connectResponse =
       connectFrame.toString("utf8");
@@ -974,7 +1047,10 @@ async function connectAndPreviewChange(
 
       await writeFrame(socket, xml);
 
-      const responseFrame = await readFrame();
+      const responseFrame = await readFrame(
+  10000,
+  frame => isNhkResponseFrame(frame, "CHANGE", "513")
+);
 
       socket.setTimeout(0);
 
