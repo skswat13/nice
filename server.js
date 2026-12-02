@@ -939,7 +939,8 @@ async function connectAndGetInfo(nhkPassword) {
 async function connectAndPreviewChange(
   nhkPassword,
   action,
-  sendToGate = false
+  sendToGate = false,
+  serviceWrapper = false
 ) {
 
   const username = process.env.NHK_USERNAME;
@@ -1019,8 +1020,12 @@ async function connectAndPreviewChange(
       reverseBuffer(hexToBuffer(cc))
     ]));
 
+    const serviceXml = serviceWrapper
+      ? `<Services><Service><DoorAction>${action}</DoorAction></Service></Services>`
+      : `<Services><DoorAction>${action}</DoorAction></Services>`;
+
     const prefix =
-      `<Request id="513" protocolType="NHK" protocolVersion="1.0" source="${escapeXml(source)}" target="${escapeXml(target)}" type="CHANGE" gw="production"><Interface/><Devices><Device id="1"><Services><DoorAction>${action}</DoorAction></Services></Device></Devices><Sign>`;
+      `<Request id="513" protocolType="NHK" protocolVersion="1.0" source="${escapeXml(source)}" target="${escapeXml(target)}" type="CHANGE" gw="production"><Interface/><Devices><Device id="1">${serviceXml}</Device></Devices><Sign>`;
 
     const unsignedBytes = Buffer.from(
       prefix.substring(0, prefix.indexOf("<Sign>")),
@@ -1123,6 +1128,10 @@ Run NHK INFO test
 
 <button onclick="runPreviewChange()" style="margin-top:12px;padding:12px">
 Run NHK CHANGE PREVIEW
+</button>
+
+<button onclick="runPreviewChangeService()" style="margin-top:12px;padding:12px">
+Run NHK CHANGE PREVIEW (Service wrapper)
 </button>
 
 <button onclick="runRealChange('open')"
@@ -1264,6 +1273,25 @@ async function runPreviewChange() {
       2
     );
 
+  } catch (e) {
+    out.textContent = String(e);
+  }
+}
+
+async function runPreviewChangeService() {
+
+  const secret = document.getElementById("secret").value;
+  const out = document.getElementById("result");
+
+  out.textContent = "Generating NHK CHANGE preview with Service wrapper...";
+
+  try {
+    const r = await fetch("/api/preview-change-service", {
+      method: "POST",
+      headers: { "x-relay-secret": secret }
+    });
+
+    out.textContent = JSON.stringify(await r.json(), null, 2);
   } catch (e) {
     out.textContent = String(e);
   }
@@ -1553,6 +1581,49 @@ const server = http.createServer(async (req, res) => {
       return json(res, 500, {
         success: false,
         test: "NHK CHANGE PREVIEW",
+        error: error.message
+      });
+    }
+  }
+
+  // =================================================
+  // PREVIEW CHANGE WITH SERVICE WRAPPER – READ ONLY
+  // =================================================
+
+  if (
+    req.method === "POST" &&
+    url.pathname === "/api/preview-change-service"
+  ) {
+
+    if (!authorized(req)) {
+      return json(res, 401, {
+        success: false,
+        error: "Unauthorized"
+      });
+    }
+
+    try {
+      const nhkPassword = await getNhkPassword();
+
+      const result = await runNhkExclusive(
+        () => connectAndPreviewChange(
+          nhkPassword,
+          "open",
+          false,
+          true
+        )
+      );
+
+      return json(res, 200, {
+        ...result,
+        test: "NHK CHANGE PREVIEW WITH SERVICE WRAPPER",
+        sentToGate: false
+      });
+
+    } catch (error) {
+      return json(res, 500, {
+        success: false,
+        test: "NHK CHANGE PREVIEW WITH SERVICE WRAPPER",
         error: error.message
       });
     }
